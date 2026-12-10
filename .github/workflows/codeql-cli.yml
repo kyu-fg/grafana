@@ -12,7 +12,7 @@ concurrency:
 
 env:
     SUITE: codeql/javascript-queries:codeql-suites/javascript-code-scanning.qls
-    DB: ${{ github.workspace }}/../codeql_db
+    DB: ${{ runner.temp }}/codeql_db
 
 jobs:
     analyze:
