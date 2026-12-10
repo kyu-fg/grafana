@@ -12,7 +12,6 @@ concurrency:
 
 env:
     SUITE: codeql/javascript-queries:codeql-suites/javascript-code-scanning.qls
-    DB: ${{ runner.temp }}/codeql_db
 
 jobs:
     analyze:
@@ -33,6 +32,7 @@ jobs:
               id: setup
             - name: Resolve CodeQL version
               run: |
+                  echo "DB=$RUNNER_TEMP/codeql_db" >> "$GITHUB_ENV"
                   echo "CODEQL=${{ steps.setup.outputs.codeql-path }}" >> "$GITHUB_ENV"
                   echo "CLI_VERSION=$(${{ steps.setup.outputs.codeql-path }} version --format=terse)" >> "$GITHUB_ENV"
             - name: Restore overlay-base cache
