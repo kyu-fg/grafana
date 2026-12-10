@@ -1,0 +1,133 @@
+name: codeql-cli
+on:
+    push:
+        branches: [main]
+        paths-ignore: [".github/workflows/probe.yml"]
+    pull_request:
+        branches: [main]
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    SUITE: codeql/javascript-queries:codeql-suites/javascript-code-scanning.qls
+    DB: ${{ github.workspace }}/../codeql_db
+
+jobs:
+    analyze:
+        # push to main: build and cache the overlay-base database.
+        # pull_request: run both "overlay" (uses the cache) and "full" (baseline, no cache) for comparison.
+        name: ${{ github.event_name == 'push' && 'base' || matrix.variant }}
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                variant: ${{ github.event_name == 'push' && fromJSON('["base"]') || fromJSON('["overlay","full"]') }}
+        permissions:
+            contents: read
+            security-events: read
+        steps:
+            - uses: actions/checkout@v7
+            - uses: github/codeql-action/setup-codeql@v4
+              id: setup
+            - name: Resolve CodeQL version
+              run: |
+                  echo "CODEQL=${{ steps.setup.outputs.codeql-path }}" >> "$GITHUB_ENV"
+                  echo "CLI_VERSION=$(${{ steps.setup.outputs.codeql-path }} version --format=terse)" >> "$GITHUB_ENV"
+            - name: Restore overlay-base cache
+              id: restore
+              if: matrix.variant == 'overlay'
+              uses: actions/cache/restore@v4
+              with:
+                  path: ${{ env.DB }}
+                  key: codeql-overlay-v1-${{ env.CLI_VERSION }}-javascript-NOMATCH
+                  restore-keys: codeql-overlay-v1-${{ env.CLI_VERSION }}-javascript-
+            - name: Decide mode
+              run: |
+                  MODE=full
+                  if [ "${{ matrix.variant }}" = base ]; then MODE=base; fi
+                  if [ "${{ matrix.variant }}" = overlay ]; then
+                    if [ -f "$DB/base-database-oids.json" ]; then MODE=overlay; else MODE=full; fi
+                  fi
+                  echo "MODE=$MODE" >> "$GITHUB_ENV"
+                  echo "mode=$MODE"
+            - name: Init database
+              run: |
+                  T0=$(date +%s)
+                  FLAGS="--force-overwrite"
+                  if [ "$MODE" = base ]; then
+                    FLAGS="--force-overwrite --overlay-base"
+                  elif [ "$MODE" = overlay ]; then
+                    git ls-files --recurse-submodules --format='%(objectname)_%(path)' | python3 -c '
+                  import sys, json
+                  cur = {}
+                  for line in sys.stdin.read().splitlines():
+                      oid, path = line.split("_", 1)
+                      cur[path] = oid
+                  base = json.load(open("'"$DB"'/base-database-oids.json"))
+                  changes = [p for p, o in cur.items() if base.get(p) != o] + [p for p in base if p not in cur]
+                  json.dump({"changes": changes}, open("'"$RUNNER_TEMP"'/overlay-changes.json", "w"))
+                  print("changed files:", len(changes), changes[:20])
+                  '
+                    FLAGS="--overlay-changes=$RUNNER_TEMP/overlay-changes.json"
+                  fi
+                  mkdir -p "$DB"
+                  "$CODEQL" database init $FLAGS --db-cluster "$DB" --source-root . \
+                    --language=javascript --build-mode=none --extractor-include-aliases --no-calculate-baseline
+                  if [ "$MODE" = base ]; then
+                    git ls-files --recurse-submodules --format='%(objectname)_%(path)' | python3 -c '
+                  import sys, json
+                  m = {}
+                  for line in sys.stdin.read().splitlines():
+                      oid, path = line.split("_", 1)
+                      m[path] = oid
+                  json.dump(m, open("'"$DB"'/base-database-oids.json", "w"))
+                  '
+                  fi
+                  echo "T_INIT=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+            - name: Extract
+              run: |
+                  T0=$(date +%s)
+                  "$CODEQL" database trace-command --use-build-mode --working-dir . "$DB/javascript"
+                  echo "T_EXTRACT=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+            - name: Finalize
+              run: |
+                  T0=$(date +%s)
+                  "$CODEQL" database finalize --finalize-dataset --threads=0 "$DB/javascript"
+                  echo "T_FINALIZE=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+            - name: Run queries
+              run: |
+                  T0=$(date +%s)
+                  EXTRA=""
+                  if [ "$MODE" = full ]; then EXTRA="--expect-discarded-cache"; fi
+                  "$CODEQL" database run-queries --threads=0 $EXTRA "$DB/javascript" "$SUITE"
+                  echo "T_QUERIES=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+            - name: Interpret results
+              if: env.MODE != 'base'
+              run: |
+                  T0=$(date +%s)
+                  PROP=""
+                  if [ "$MODE" = overlay ]; then PROP="--sarif-run-property=incrementalMode=overlay"; fi
+                  "$CODEQL" database interpret-results --format=sarif-latest --output="$RUNNER_TEMP/results.sarif" $PROP "$DB/javascript" "$SUITE"
+                  python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["runs"][0]["results"]; print("alerts:", len(r))' "$RUNNER_TEMP/results.sarif" | tee -a "$GITHUB_STEP_SUMMARY"
+                  echo "T_INTERPRET=$(( $(date +%s) - T0 ))" >> "$GITHUB_ENV"
+            - name: Trim cache for overlay-base
+              if: env.MODE == 'base'
+              run: |
+                  "$CODEQL" database cleanup --cache-cleanup=overlay "$DB/javascript"
+            - name: Save overlay-base cache
+              if: env.MODE == 'base'
+              uses: actions/cache/save@v4
+              with:
+                  path: ${{ env.DB }}
+                  key: codeql-overlay-v1-${{ env.CLI_VERSION }}-javascript-${{ github.sha }}
+            - name: Timing summary
+              if: always()
+              run: |
+                  {
+                    echo "### mode=$MODE (variant=${{ matrix.variant }})"
+                    echo "| init | extract | finalize | queries | interpret |"
+                    echo "|---|---|---|---|---|"
+                    echo "| ${T_INIT:-}s | ${T_EXTRACT:-}s | ${T_FINALIZE:-}s | ${T_QUERIES:-}s | ${T_INTERPRET:-}s |"
+                  } | tee -a "$GITHUB_STEP_SUMMARY"
